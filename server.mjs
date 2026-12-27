@@ -204,6 +204,12 @@ const server = http.createServer(async (req, res) => {
     const file = normalize(join(root, requested));
     if (!file.startsWith(root)) return send(res, 403, 'Forbidden');
     const body = await readFile(file);
+    const id = url.searchParams.get('episode');
+    if (requested === 'index.html' && /^tag:soundcloud,2010:tracks\/\d{1,20}$/.test(id)) {
+      const episode = await previewEpisode(id);
+      res.writeHead(200, { 'content-type': types['.html'], 'cache-control': 'no-store' });
+      return res.end(episodePreview(body.toString(), episode));
+    }
     res.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream' });
     res.end(body);
   } catch (error) {
@@ -598,7 +604,7 @@ async function saveLibraryConfig(config) {
 
 function authHeaders(token) { return { accept:'application/json; charset=utf-8', authorization:`OAuth ${token}` }; }
 
-async function getSoundcloudToken() {
+async function getSoundcloudToken(signal) {
   if (soundcloudToken && Date.now() < tokenExpiresAt) return soundcloudToken;
   const clientId = process.env.SOUNDCLOUD_CLIENT_ID;
   const clientSecret = process.env.SOUNDCLOUD_CLIENT_SECRET;
@@ -606,13 +612,62 @@ async function getSoundcloudToken() {
   const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
   const response = await fetch('https://secure.soundcloud.com/oauth/token', {
     method:'POST', headers:{ accept:'application/json; charset=utf-8', 'content-type':'application/x-www-form-urlencoded', authorization:`Basic ${basic}` },
-    body:'grant_type=client_credentials', signal:AbortSignal.timeout(15000)
+    body:'grant_type=client_credentials', signal:signal ?? AbortSignal.timeout(15000)
   });
   if (!response.ok) throw new Error(`SoundCloud authorization failed (${response.status})`);
   const data = await response.json();
   soundcloudToken = data.access_token;
   tokenExpiresAt = Date.now() + Math.max(60, Number(data.expires_in || 3600) - 120) * 1000;
   return soundcloudToken;
+}
+
+// A cold catalog can take several seconds to load. Fetch only the shared track.
+async function previewEpisode(id) {
+  const cached = catalogCache.episodes?.find(item => item.id === id);
+  if (cached && Date.now() < catalogCache.expiresAt) return cached;
+  const fallback = cached || { id, title: 'Rabbi Joey Soffer Shiurim' };
+  const signal = AbortSignal.timeout(3000);
+  try {
+    const token = await getSoundcloudToken(signal);
+    const trackId = id.split('/').pop();
+    const response = await fetch(`https://api.soundcloud.com/tracks/${trackId}`, {
+      headers: authHeaders(token), signal
+    });
+    if (!response.ok) return fallback;
+    const track = await response.json();
+    if (String(track.user_id ?? track.user?.id) !== soundcloudUserId ||
+        track.sharing !== 'public' || !track.title) return fallback;
+    return { id, title: track.title, art: track.artwork_url || track.user?.avatar_url };
+  } catch {
+    // Keep playback accessible when SoundCloud is slow or unavailable.
+    return fallback;
+  }
+}
+
+const previewOrigin = 'https://shiurim.onrender.com';
+const escape = value => String(value).replaceAll('&','&amp;').replaceAll('"','&quot;')
+  .replaceAll('<','&lt;').replaceAll('>','&gt;');
+
+function episodePreview(html, episode) {
+  const { id } = episode;
+  const url = new URL(previewOrigin);
+  url.searchParams.set('episode', id);
+  let image = previewOrigin + '/icon-theme-classic-512.png';
+  if (/^https:\/\/i\d+\.sndcdn\.com\/[\w-]+-large\.jpg$/.test(episode.art)) {
+    image = episode.art.replace(/-large\.jpg$/, '-t500x500.jpg');
+  }
+  const fields = {
+    title: episode.title,
+    description: 'Listen to Rabbi Joey Soffer Shiurim on RJS Torah.',
+    site_name: 'Rabbi Joey Soffer Shiurim',
+    type: 'website',
+    url: url.href,
+    image,
+    'image:alt': episode.title
+  };
+  const tags = Object.entries(fields).map(([key,value]) =>
+    '<meta property="og:' + key + '" content="' + escape(value) + '">').join('\n');
+  return html.replace(/<\/head>/i, () => tags + '\n</head>');
 }
 
 async function getSoundcloudEpisodes(forceRefresh = false) {
